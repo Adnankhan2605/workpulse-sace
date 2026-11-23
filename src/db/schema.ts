@@ -141,3 +141,23 @@ export const awards = pgTable("awards", {
   quote: text("quote"),
   featured: boolean("featured").notNull().default(false),
 });
+
+export const userPresence = pgTable("user_presence", {
+  userId: text("user_id").primaryKey(),
+  status: text("status").notNull().default("On Desk"),
+  isCustomStatus: boolean("is_custom_status").notNull().default(false),
+  availableFor: text("available_for").notNull().default("1o1"),
+  isCustomAvailability: boolean("is_custom_availability").notNull().default(false),
+  availableFrom: text("available_from"),
+  availableUntil: text("available_until"),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const battalions = pgTable("battalions", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  createdBy: text("created_by").notNull(),
+  memberIds: jsonb("member_ids").$type<string[]>().notNull().default([]),
+  createdAt: text("created_at").notNull(),
+});

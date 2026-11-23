@@ -23,6 +23,7 @@ import {
   PanelLeftClose,
   MessageSquare,
   Plane,
+  Radio,
   ScrollText,
   Settings,
   ShieldCheck,
@@ -50,6 +51,14 @@ import type { Role } from "@/lib/types";
 import { EodLogoutDialog } from "@/components/eod-logout-dialog";
 import { fmtRelativeTime, fmtTime } from "@/lib/format";
 import { DualTimezoneClock } from "@/components/dual-timezone-clock";
+import { BattalionNavItem } from "@/components/battalion-nav-item";
+import { PresenceSetupModal } from "@/components/presence-setup-modal";
+import {
+  PRESENCE_SESSION_KEY,
+  formatRemainingTime,
+  getPresenceStatusTone,
+  isPresenceExpired,
+} from "@/lib/battalion";
 
 interface NavItem {
   to: string;
@@ -594,15 +603,72 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
 
 const SIDEBAR_KEY = "sace-sidebar-open";
 
+function HeaderPresencePill({ onClick }: { onClick: () => void }) {
+  const { myPresence } = useApp();
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+
+  React.useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const expired = isPresenceExpired(myPresence, nowMs);
+  const statusLabel = myPresence && !expired ? myPresence.status : "Set status";
+  const remaining =
+    myPresence && !expired ? formatRemainingTime(myPresence.availableUntil, nowMs) : null;
+  const tone = myPresence
+    ? getPresenceStatusTone(myPresence.status, expired)
+    : "border-[#8A007E]/35 bg-[#5B00A3]/10 text-[#5B00A3] dark:border-purple-400/35 dark:bg-purple-500/15 dark:text-purple-200";
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        "hidden md:inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors hover:opacity-90 whitespace-nowrap",
+        tone,
+      )}
+      title={
+        myPresence && !expired
+          ? `Live: ${myPresence.status} · Available for ${myPresence.availableFor} (${remaining}). Click to update.`
+          : "Click to set your live availability & status"
+      }
+    >
+      <Radio className="h-3.5 w-3.5 shrink-0" />
+      <span className="max-w-[120px] truncate">{statusLabel}</span>
+      {remaining && (
+        <span className="border-l border-current/25 pl-1.5 text-[11px] tabular-nums opacity-85">
+          {remaining}
+        </span>
+      )}
+    </button>
+  );
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { me, ready, logout, can, unreadCounts, markModuleRead } = useApp();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [sidebarOpen, setSidebarOpen] = React.useState(true);
   const [eodOpen, setEodOpen] = React.useState(false);
+  const [presenceModalOpen, setPresenceModalOpen] = React.useState(false);
+  const [isMandatoryPresencePrompt, setIsMandatoryPresencePrompt] = React.useState(false);
   const { isPunchedIn, handlePunchOutClick: handleSidebarPunchOut } = usePunchOutGuard(() =>
     setEodOpen(true),
   );
+
+  React.useEffect(() => {
+    if (!ready || !me) return;
+    try {
+      const alreadySet = window.sessionStorage.getItem(PRESENCE_SESSION_KEY);
+      if (!alreadySet) {
+        setIsMandatoryPresencePrompt(true);
+        setPresenceModalOpen(true);
+      }
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }, [ready, me]);
 
   React.useEffect(() => {
     if (localStorage.getItem(SIDEBAR_KEY) === "closed") setSidebarOpen(false);
@@ -676,39 +742,41 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           const active = pathname === item.to;
           const badgeCount = unreadCounts[item.to] ?? 0;
           return (
-            <Link
-              key={item.to}
-              to={item.to}
-              className={cn(
-                "group flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-150",
-                active
-                  ? "bg-sidebar-primary text-sidebar-primary-foreground font-semibold shadow-xs"
-                  : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-              )}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <item.icon
-                  className={cn(
-                    "h-4 w-4 shrink-0 transition-transform group-hover:scale-105",
-                    active ? "text-sidebar-primary-foreground" : "text-sidebar-foreground/70",
-                  )}
-                />
-                <span className="truncate">{item.label}</span>
-              </div>
-              {badgeCount > 0 && (
-                <span
-                  className={cn(
-                    "ml-auto flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums shadow-xs transition-colors",
-                    active
-                      ? "bg-sidebar-primary-foreground text-sidebar-primary font-extrabold"
-                      : "bg-rose-500 text-white shadow-rose-950/40",
-                  )}
-                  title={`${badgeCount} unread or pending`}
-                >
-                  {badgeCount > 99 ? "99+" : badgeCount}
-                </span>
-              )}
-            </Link>
+            <React.Fragment key={item.to}>
+              <Link
+                to={item.to}
+                className={cn(
+                  "group flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-150",
+                  active
+                    ? "bg-sidebar-primary text-sidebar-primary-foreground font-semibold shadow-xs"
+                    : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+                )}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <item.icon
+                    className={cn(
+                      "h-4 w-4 shrink-0 transition-transform group-hover:scale-105",
+                      active ? "text-sidebar-primary-foreground" : "text-sidebar-foreground/70",
+                    )}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </div>
+                {badgeCount > 0 && (
+                  <span
+                    className={cn(
+                      "ml-auto flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums shadow-xs transition-colors",
+                      active
+                        ? "bg-sidebar-primary-foreground text-sidebar-primary font-extrabold"
+                        : "bg-rose-500 text-white shadow-rose-950/40",
+                    )}
+                    title={`${badgeCount} unread or pending`}
+                  >
+                    {badgeCount > 99 ? "99+" : badgeCount}
+                  </span>
+                )}
+              </Link>
+              {item.to === "/dashboard" && <BattalionNavItem active={pathname === "/battalion"} />}
+            </React.Fragment>
           );
         })}
       </nav>
@@ -762,6 +830,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </p>
           </div>
           <DualTimezoneClock variant="compact" className="hidden lg:flex" />
+          <HeaderPresencePill
+            onClick={() => {
+              setIsMandatoryPresencePrompt(false);
+              setPresenceModalOpen(true);
+            }}
+          />
           <HeaderPunchStatus onOpenEod={() => setEodOpen(true)} />
           <NotificationBell />
           <Link to="/settings" aria-label="Profile settings">
@@ -773,6 +847,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
+      <PresenceSetupModal
+        open={presenceModalOpen}
+        onOpenChange={(nextOpen) => {
+          setPresenceModalOpen(nextOpen);
+          if (!nextOpen) {
+            setIsMandatoryPresencePrompt(false);
+          }
+        }}
+        isMandatoryLoginPrompt={isMandatoryPresencePrompt}
+      />
       <EodLogoutDialog
         open={eodOpen}
         onOpenChange={setEodOpen}

@@ -15,6 +15,8 @@ import type {
   CompanyHoliday,
   MonthlyReview,
   VaultItem,
+  UserPresence,
+  Battalion,
 } from "./types";
 import { DEFAULT_OFFICE_GEOFENCE } from "./geofence";
 
@@ -322,6 +324,17 @@ export function createSeedState(): AppState {
     monthlyReviews: [] as MonthlyReview[],
     vaultItems: [] as VaultItem[],
     officeGeofence: { ...DEFAULT_OFFICE_GEOFENCE },
+    userPresence: {} as Record<string, UserPresence>,
+    battalions: [
+      {
+        id: "bat-ops-admissions",
+        name: "Operations & Admissions Vanguard",
+        description: "Core student onboarding, partner admissions, and daily operations squad.",
+        createdBy: "u-hakeem",
+        memberIds: ["u-hakeem", "u-sarah", "u-farhan"],
+        createdAt: initDate,
+      },
+    ] as Battalion[],
     ticketSeq: 101,
     sessionUserId: null,
     adminPerms: DEFAULT_ADMIN_PERMS,

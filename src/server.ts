@@ -74,9 +74,64 @@ function withSecurityHeaders(response: Response): Response {
   });
 }
 
+async function handleBattalionApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (path !== "/api/presence" && path !== "/api/battalions") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+  }
+
+  try {
+    if (path === "/api/presence" && (request.method === "PUT" || request.method === "POST")) {
+      const { saveUserPresenceRecord } = await import("./lib/battalion.server.ts");
+      const payload = await request.json();
+      const result = await saveUserPresenceRecord(auth.userId, payload);
+      return json(result, 200);
+    }
+
+    if (path === "/api/battalions" && request.method === "GET") {
+      const { fetchPopulatedBattalions } = await import("./lib/battalion.server.ts");
+      const result = await fetchPopulatedBattalions(auth.userId);
+      return json(result, 200);
+    }
+
+    if (path === "/api/battalions" && request.method === "POST") {
+      if (auth.role !== "admin" && auth.role !== "super_admin") {
+        return json({ ok: false, error: "Forbidden: Admin or Super Admin role required." }, 403);
+      }
+      const { createBattalionRecord } = await import("./lib/battalion.server.ts");
+      const payload = await request.json();
+      const result = await createBattalionRecord(auth.userId, auth.role, payload);
+      return json(result, 201);
+    }
+
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Request failed.";
+    const status = message.startsWith("Forbidden:") ? 403 : 400;
+    return json({ ok: false, error: message }, status);
+  }
+}
+
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      const apiResponse = await handleBattalionApi(request);
+      if (apiResponse) {
+        return withSecurityHeaders(apiResponse);
+      }
       const handler = await getServerEntry();
       const response = await handler.fetch(request, env, ctx);
       const normalized = await normalizeCatastrophicSsrResponse(response);

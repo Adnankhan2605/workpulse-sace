@@ -269,6 +269,48 @@ export interface VaultItem {
   unlockedAt?: string | null;
 }
 
+export interface UserPresence {
+  userId: string;
+  status: string;
+  isCustomStatus: boolean;
+  availableFor: string;
+  isCustomAvailability: boolean;
+  availableFrom: string | null;
+  availableUntil: string | null;
+  updatedAt: string;
+}
+
+export interface Battalion {
+  id: string;
+  name: string;
+  description: string;
+  createdBy: string;
+  memberIds: string[];
+  createdAt: string;
+}
+
+export interface BattalionMember {
+  id: string;
+  fullName: string;
+  username: string;
+  designation: string;
+  department: string;
+  role: Role;
+  avatarColor: string;
+  avatarUrl?: string | null;
+  presence: UserPresence | null;
+}
+
+export interface PopulatedBattalion {
+  id: string;
+  name: string;
+  description: string;
+  createdBy: string;
+  memberIds: string[];
+  createdAt: string;
+  members: BattalionMember[];
+}
+
 export interface AppState {
   users: User[];
   attendance: AttendanceRecord[];
@@ -286,6 +328,8 @@ export interface AppState {
   monthlyReviews: MonthlyReview[];
   vaultItems: VaultItem[];
   officeGeofence?: OfficeGeofenceConfig;
+  userPresence?: Record<string, UserPresence>;
+  battalions?: Battalion[];
   ticketSeq: number;
   sessionUserId: string | null;
   /** Super Admin controls exactly what Admins can see and do. */

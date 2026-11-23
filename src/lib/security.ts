@@ -239,6 +239,7 @@ export function clearPortalClientStorage(userId?: string | null): void {
     window.sessionStorage.removeItem("sace_vault_paste_draft");
     window.sessionStorage.removeItem("sace_vault_paste_recipient");
     window.sessionStorage.removeItem("sace_vision_dismissed");
+    window.sessionStorage.removeItem("workpulse_presence_set");
   } catch {
     // Ignore storage access errors in private contexts
   }

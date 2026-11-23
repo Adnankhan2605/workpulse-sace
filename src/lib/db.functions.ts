@@ -213,6 +213,8 @@ function scopeStateForCaller(
     monthlyReviews: (fullState.monthlyReviews ?? []).filter((r) => teamIds.has(r.userId)),
     vaultItems: scopedVaults,
     officeGeofence: fullState.officeGeofence ?? { ...DEFAULT_OFFICE_GEOFENCE },
+    userPresence: fullState.userPresence ?? {},
+    battalions: fullState.battalions ?? [],
     ticketSeq: fullState.ticketSeq ?? 1000,
     sessionUserId: callerId,
     adminPerms: fullState.adminPerms ?? [],
@@ -555,6 +557,8 @@ export const saveScopedPortalState = createServerFn({ method: "POST" })
       monthlyReviews: mergeUserOwned(existing.monthlyReviews ?? [], incoming.monthlyReviews),
       vaultItems: mergedVaults,
       officeGeofence: activeGeofence,
+      userPresence: existing.userPresence ?? {},
+      battalions: existing.battalions ?? [],
       ticketSeq: Math.max(existing.ticketSeq ?? 1000, incoming.ticketSeq),
       sessionUserId: null, // Never persist active session ID in shared DB blob
       adminPerms,

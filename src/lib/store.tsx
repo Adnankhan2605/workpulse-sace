@@ -20,6 +20,8 @@ import {
   type SaveAccountInput,
 } from "./accounts.functions";
 import { askAddy } from "./addy.functions";
+import { updateMyPresence } from "./battalion.functions";
+import type { UpdatePresenceInput } from "./battalion";
 import type {
   AppNotification,
   AppState,
@@ -36,6 +38,7 @@ import type {
   TaskProof,
   Ticket,
   User,
+  UserPresence,
   VaultItem,
 } from "./types";
 
@@ -57,6 +60,8 @@ function createEmptyState(): AppState {
     monthlyReviews: [],
     vaultItems: [],
     officeGeofence: { ...DEFAULT_OFFICE_GEOFENCE },
+    userPresence: {},
+    battalions: [],
     ticketSeq: 1000,
     sessionUserId: null,
     adminPerms: DEFAULT_ADMIN_PERMS,
@@ -114,6 +119,10 @@ interface Ctx {
   markModuleRead: (pathOrModule: string) => void;
   unreadCounts: Record<string, number>;
   log: (action: string, detail: string) => void;
+  myPresence: UserPresence | null;
+  updatePresence: (
+    input: UpdatePresenceInput,
+  ) => Promise<{ ok: boolean; error?: string; presence?: UserPresence }>;
   reset: () => void;
 }
 
@@ -132,7 +141,11 @@ const SUPER_ADMIN_PERMS: Perm[] = [
   "system_settings",
 ];
 
-const AppCtx = React.createContext<Ctx | null>(null);
+declare global {
+  var __saceAppCtx: React.Context<Ctx | null> | undefined;
+}
+
+const AppCtx = (globalThis.__saceAppCtx ??= React.createContext<Ctx | null>(null));
 
 function errMessage(e: unknown, fallback: string) {
   const raw = e instanceof Error ? e.message : String(e ?? "");
@@ -701,6 +714,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     markModuleRead,
     unreadCounts,
     log,
+    myPresence: me ? (merged.userPresence?.[me.id] ?? null) : null,
+    updatePresence: async (input) => {
+      try {
+        const res = await updateMyPresence({ data: input });
+        if (res.ok && res.presence) {
+          const saved = res.presence;
+          setState((prev) => ({
+            ...prev,
+            userPresence: {
+              ...(prev.userPresence ?? {}),
+              [saved.userId]: saved,
+            },
+          }));
+          return { ok: true, presence: saved };
+        }
+        return { ok: false, error: "Could not update presence." };
+      } catch (err) {
+        return { ok: false, error: errMessage(err, "Could not update presence.") };
+      }
+    },
     reset: () => {
       setClientSessionToken(null);
       clearPortalClientStorage(sessionUserId);

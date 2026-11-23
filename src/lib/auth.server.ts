@@ -221,16 +221,33 @@ export async function getAdminPermsFromState(): Promise<Perm[]> {
   return Array.isArray(state?.adminPerms) ? state.adminPerms : DEFAULT_ADMIN_PERMS;
 }
 
-export async function resolveAuthenticatedUser(): Promise<{
+export async function resolveAuthenticatedUserFromRequest(req?: Request | null): Promise<{
   userId: string;
   role: Role;
   user: User;
 } | null> {
-  const req = getRequest();
   const sessionHeader = req?.headers?.get("x-sace-session")?.trim() ?? "";
+  const cookieHeader = req?.headers?.get("cookie") ?? "";
+  let cookieToken = "";
+  if (cookieHeader) {
+    for (const part of cookieHeader.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx > 0 && part.slice(0, idx).trim() === SESSION_COOKIE_NAME) {
+        cookieToken = decodeURIComponent(part.slice(idx + 1).trim());
+        break;
+      }
+    }
+  }
+
+  let startCookie = "";
+  try {
+    startCookie = getCookie(SESSION_COOKIE_NAME) ?? "";
+  } catch {
+    // Outside TanStack request context
+  }
 
   // 1. Check signed HttpOnly portal session cookie OR x-sace-session signed header
-  const candidateToken = getCookie(SESSION_COOKIE_NAME) || sessionHeader;
+  const candidateToken = startCookie || cookieToken || sessionHeader;
   if (candidateToken) {
     const sub = verifySignedToken(candidateToken);
     if (sub) {
@@ -250,7 +267,6 @@ export async function resolveAuthenticatedUser(): Promise<{
   const supaUrl = process.env["SUPABASE_URL"];
   const supaKey = process.env["SUPABASE_PUBLISHABLE_KEY"];
   if (supaUrl && supaKey) {
-    const req = getRequest();
     const authHeader = req?.headers?.get("authorization") ?? "";
     if (authHeader.startsWith("Bearer ")) {
       const token = authHeader.slice("Bearer ".length).trim();
@@ -281,4 +297,12 @@ export async function resolveAuthenticatedUser(): Promise<{
   }
 
   return null;
+}
+
+export async function resolveAuthenticatedUser(): Promise<{
+  userId: string;
+  role: Role;
+  user: User;
+} | null> {
+  return resolveAuthenticatedUserFromRequest(getRequest());
 }
