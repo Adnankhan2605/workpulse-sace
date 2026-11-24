@@ -1,7 +1,16 @@
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { ImagePlus, Loader2, MapPin, Navigation, ShieldCheck } from "lucide-react";
+import {
+  Clock,
+  ImagePlus,
+  Loader2,
+  MapPin,
+  Navigation,
+  Plus,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
 import { AppShell, Initials, PageHeader, roleLabel } from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -10,8 +19,14 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useApp } from "@/lib/store";
-import { DEFAULT_OFFICE_GEOFENCE, requestCurrentPosition } from "@/lib/geofence";
+import {
+  DEFAULT_OFFICE_GEOFENCE,
+  formatShiftTime12h,
+  getConfiguredOffices,
+  requestCurrentPosition,
+} from "@/lib/geofence";
 import { PASSWORD_POLICY_ERROR, isStrongPassword, validateAndNormalizeImage } from "@/lib/security";
+import type { OfficeLocation } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/settings")({
@@ -53,12 +68,18 @@ function SettingsPage() {
   const [busy, setBusy] = React.useState(false);
 
   const [geoEnabled, setGeoEnabled] = React.useState(currentGeofence.enabled);
-  const [officeName, setOfficeName] = React.useState(currentGeofence.officeName);
-  const [officeLat, setOfficeLat] = React.useState(String(currentGeofence.latitude));
-  const [officeLon, setOfficeLon] = React.useState(String(currentGeofence.longitude));
-  const [radiusMeters, setRadiusMeters] = React.useState(String(currentGeofence.radiusMeters));
+  const [offices, setOffices] = React.useState<OfficeLocation[]>(() =>
+    getConfiguredOffices(currentGeofence),
+  );
+  const [shiftStartTime, setShiftStartTime] = React.useState(
+    currentGeofence.shiftStartTime ?? "09:30",
+  );
+  const [shiftEndTime, setShiftEndTime] = React.useState(currentGeofence.shiftEndTime ?? "18:30");
+  const [lateCarryoverEnabled, setLateCarryoverEnabled] = React.useState(
+    currentGeofence.lateCarryoverEnabled ?? true,
+  );
   const [geoBusy, setGeoBusy] = React.useState(false);
-  const [detectingLoc, setDetectingLoc] = React.useState(false);
+  const [detectingOfficeId, setDetectingOfficeId] = React.useState<string | null>(null);
 
   const fileRef = React.useRef<HTMLInputElement>(null);
 
@@ -74,10 +95,10 @@ function SettingsPage() {
   React.useEffect(() => {
     if (state.officeGeofence) {
       setGeoEnabled(state.officeGeofence.enabled);
-      setOfficeName(state.officeGeofence.officeName);
-      setOfficeLat(String(state.officeGeofence.latitude));
-      setOfficeLon(String(state.officeGeofence.longitude));
-      setRadiusMeters(String(state.officeGeofence.radiusMeters));
+      setOffices(getConfiguredOffices(state.officeGeofence));
+      setShiftStartTime(state.officeGeofence.shiftStartTime ?? "09:30");
+      setShiftEndTime(state.officeGeofence.shiftEndTime ?? "18:30");
+      setLateCarryoverEnabled(state.officeGeofence.lateCarryoverEnabled ?? true);
     }
   }, [state.officeGeofence]);
 
@@ -85,19 +106,54 @@ function SettingsPage() {
     return null;
   }
 
-  async function detectCurrentOfficeGps() {
-    setDetectingLoc(true);
+  function updateOfficeField<K extends keyof OfficeLocation>(
+    officeId: string,
+    key: K,
+    value: OfficeLocation[K],
+  ) {
+    setOffices((prev) => prev.map((o) => (o.id === officeId ? { ...o, [key]: value } : o)));
+  }
+
+  function handleAddOffice() {
+    const newId = `office-${Date.now().toString(36)}`;
+    const primary = offices[0] ?? DEFAULT_OFFICE_GEOFENCE;
+    setOffices((prev) => [
+      ...prev,
+      {
+        id: newId,
+        name: `Branch Office ${prev.length + 1}`,
+        latitude: primary.latitude,
+        longitude: primary.longitude,
+        radiusMeters: 150,
+        enabled: true,
+      },
+    ]);
+  }
+
+  function handleRemoveOffice(officeId: string) {
+    if (offices.length <= 1) {
+      toast.error("At least one office location is required.");
+      return;
+    }
+    setOffices((prev) => prev.filter((o) => o.id !== officeId));
+  }
+
+  async function detectCurrentOfficeGps(officeId: string) {
+    setDetectingOfficeId(officeId);
     try {
       const coords = await requestCurrentPosition();
-      setOfficeLat(String(coords.latitude));
-      setOfficeLon(String(coords.longitude));
+      setOffices((prev) =>
+        prev.map((o) =>
+          o.id === officeId ? { ...o, latitude: coords.latitude, longitude: coords.longitude } : o,
+        ),
+      );
       toast.success(
         `Captured GPS coordinates (${coords.latitude}, ${coords.longitude}) · ±${coords.accuracyMeters}m`,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not capture current GPS location.");
     } finally {
-      setDetectingLoc(false);
+      setDetectingOfficeId(null);
     }
   }
 
@@ -107,33 +163,58 @@ function SettingsPage() {
       toast.error("Admin access required to update office geofencing.");
       return;
     }
-    const lat = Number(officeLat);
-    const lon = Number(officeLon);
-    const radius = Number(radiusMeters);
-    if (!officeName.trim()) {
-      toast.error("Enter an office location name.");
+
+    if (offices.length === 0) {
+      toast.error("Add at least one office location.");
       return;
     }
-    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
-      toast.error("Office Latitude must be a valid number between -90 and 90.");
+
+    for (const office of offices) {
+      if (!office.name.trim()) {
+        toast.error("Every office location must have a name.");
+        return;
+      }
+      if (!Number.isFinite(office.latitude) || office.latitude < -90 || office.latitude > 90) {
+        toast.error(`"${office.name}": Latitude must be between -90 and 90.`);
+        return;
+      }
+      if (!Number.isFinite(office.longitude) || office.longitude < -180 || office.longitude > 180) {
+        toast.error(`"${office.name}": Longitude must be between -180 and 180.`);
+        return;
+      }
+      if (
+        !Number.isFinite(office.radiusMeters) ||
+        office.radiusMeters < 10 ||
+        office.radiusMeters > 50000
+      ) {
+        toast.error(`"${office.name}": Allowed radius must be between 10m and 50,000m.`);
+        return;
+      }
+    }
+
+    if (!/^\d{1,2}:\d{2}$/.test(shiftStartTime) || !/^\d{1,2}:\d{2}$/.test(shiftEndTime)) {
+      toast.error("Please select valid standard login and logout times.");
       return;
     }
-    if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
-      toast.error("Office Longitude must be a valid number between -180 and 180.");
-      return;
-    }
-    if (!Number.isFinite(radius) || radius < 10 || radius > 50000) {
-      toast.error("Allowed Radius must be between 10 meters and 50,000 meters.");
-      return;
-    }
+
+    const sanitizedOffices = offices.map((o) => ({
+      ...o,
+      name: o.name.trim(),
+      radiusMeters: Math.round(o.radiusMeters),
+    }));
+    const primary = sanitizedOffices[0]!;
 
     setGeoBusy(true);
     const res = await saveOfficeGeofence({
       enabled: geoEnabled,
-      officeName: officeName.trim(),
-      latitude: lat,
-      longitude: lon,
-      radiusMeters: Math.round(radius),
+      officeName: primary.name,
+      latitude: primary.latitude,
+      longitude: primary.longitude,
+      radiusMeters: primary.radiusMeters,
+      offices: sanitizedOffices,
+      shiftStartTime,
+      shiftEndTime,
+      lateCarryoverEnabled,
     });
     setGeoBusy(false);
 
@@ -141,7 +222,7 @@ function SettingsPage() {
       toast.error(res.error ?? "Failed to save office geofence configuration.");
       return;
     }
-    toast.success("Office geofencing settings saved securely.");
+    toast.success("Multi-office geofencing & shift timing settings saved.");
   }
 
   async function pickAvatar(file: File | undefined) {
@@ -308,7 +389,7 @@ function SettingsPage() {
 
           {isAdmin && (
             <Card className="rounded-2xl border-border">
-              <CardContent className="space-y-4 p-5">
+              <CardContent className="space-y-5 p-5">
                 <div className="flex items-start justify-between gap-3 border-b border-border/60 pb-3">
                   <div className="flex items-center gap-2.5">
                     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
@@ -316,10 +397,11 @@ function SettingsPage() {
                     </div>
                     <div>
                       <h3 className="font-semibold text-foreground">
-                        Office Geofencing &amp; Punch-In Boundary
+                        Office Geofencing &amp; Shift Hours
                       </h3>
                       <p className="text-xs text-muted-foreground">
-                        Restrict employee punch-ins to physical office GPS coordinates.
+                        Manage multiple office punch-in boundaries and standard shift login/logout
+                        times.
                       </p>
                     </div>
                   </div>
@@ -335,121 +417,267 @@ function SettingsPage() {
                   </div>
                 </div>
 
-                <form className="space-y-4" onSubmit={handleSaveGeofence}>
-                  <div className="space-y-2">
-                    <Label htmlFor="office-name">Office location name</Label>
-                    <Input
-                      id="office-name"
-                      value={officeName}
-                      onChange={(e) => setOfficeName(e.target.value)}
-                      placeholder="e.g. SACE Group Headquarters"
-                      required
-                    />
-                  </div>
-
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="space-y-2">
-                      <Label htmlFor="office-lat">Office Latitude</Label>
-                      <Input
-                        id="office-lat"
-                        type="number"
-                        step="any"
-                        min={-90}
-                        max={90}
-                        className="font-mono tabular-nums"
-                        value={officeLat}
-                        onChange={(e) => setOfficeLat(e.target.value)}
-                        placeholder="17.385044"
-                        required
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="office-lon">Office Longitude</Label>
-                      <Input
-                        id="office-lon"
-                        type="number"
-                        step="any"
-                        min={-180}
-                        max={180}
-                        className="font-mono tabular-nums"
-                        value={officeLon}
-                        onChange={(e) => setOfficeLon(e.target.value)}
-                        placeholder="78.486671"
-                        required
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
+                <form className="space-y-5" onSubmit={handleSaveGeofence}>
+                  {/* Standard Shift Login & Logout Schedule */}
+                  <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-4">
                     <div className="flex items-center justify-between gap-2">
-                      <Label htmlFor="office-radius">Allowed Radius (meters)</Label>
-                      <div className="flex items-center gap-1">
-                        {[50, 100, 250, 500].map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            onClick={() => setRadiusMeters(String(preset))}
-                            className={cn(
-                              "rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer",
-                              Number(radiusMeters) === preset
-                                ? "border-primary bg-primary/15 text-primary"
-                                : "border-border bg-muted/40 text-muted-foreground hover:text-foreground",
-                            )}
-                          >
-                            {preset}m
-                          </button>
-                        ))}
+                      <div className="flex items-center gap-2">
+                        <Clock className="h-4 w-4 text-primary" />
+                        <span className="text-xs font-semibold uppercase tracking-wide text-foreground">
+                          Standard Shift Timing
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-medium tabular-nums text-muted-foreground">
+                        {formatShiftTime12h(shiftStartTime)} – {formatShiftTime12h(shiftEndTime)}
+                      </span>
+                    </div>
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="shift-login-time" className="text-xs">
+                          Standard Login Time
+                        </Label>
+                        <Input
+                          id="shift-login-time"
+                          type="time"
+                          value={shiftStartTime}
+                          onChange={(e) => setShiftStartTime(e.target.value)}
+                          className="h-9 font-mono tabular-nums"
+                          required
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="shift-logout-time" className="text-xs">
+                          Standard Logout Time
+                        </Label>
+                        <Input
+                          id="shift-logout-time"
+                          type="time"
+                          value={shiftEndTime}
+                          onChange={(e) => setShiftEndTime(e.target.value)}
+                          className="h-9 font-mono tabular-nums"
+                          required
+                        />
                       </div>
                     </div>
-                    <Input
-                      id="office-radius"
-                      type="number"
-                      min={10}
-                      max={50000}
-                      step={5}
-                      className="font-mono tabular-nums"
-                      value={radiusMeters}
-                      onChange={(e) => setRadiusMeters(e.target.value)}
-                      placeholder="100"
-                      required
-                    />
-                    <p className="text-[11px] text-muted-foreground">
-                      Haversine distance checks run on both client and server on every punch-in.
-                    </p>
+
+                    <div className="flex items-start justify-between gap-3 pt-1 border-t border-border/60">
+                      <div className="space-y-0.5">
+                        <Label htmlFor="late-carryover-toggle" className="text-xs font-semibold">
+                          Carry forward late arrival to logout time
+                        </Label>
+                        <p className="text-[11px] text-muted-foreground leading-relaxed">
+                          If a teammate logs in late (e.g. +40 mins after{" "}
+                          {formatShiftTime12h(shiftStartTime)}), they can only punch out after +40
+                          mins past {formatShiftTime12h(shiftEndTime)}.
+                        </p>
+                      </div>
+                      <Switch
+                        id="late-carryover-toggle"
+                        checked={lateCarryoverEnabled}
+                        onCheckedChange={setLateCarryoverEnabled}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Multi-Office Locations */}
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold uppercase tracking-wide text-foreground">
+                          Office Locations ({offices.length})
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Employees can punch in from inside any enabled office boundary below.
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleAddOffice}
+                        className="h-8 gap-1 text-xs"
+                      >
+                        <Plus className="h-3.5 w-3.5" /> Add Office
+                      </Button>
+                    </div>
+
+                    <div className="space-y-3">
+                      {offices.map((office, idx) => (
+                        <div
+                          key={office.id}
+                          className="space-y-3 rounded-xl border border-border bg-card p-3.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-foreground">
+                              {idx === 0 ? "Primary Office" : `Office Branch #${idx + 1}`}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer">
+                                <Switch
+                                  checked={office.enabled}
+                                  onCheckedChange={(v) =>
+                                    updateOfficeField(office.id, "enabled", v)
+                                  }
+                                />
+                                <span>{office.enabled ? "Enabled" : "Paused"}</span>
+                              </label>
+                              {offices.length > 1 && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => handleRemoveOffice(office.id)}
+                                  className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                                  title="Remove office"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <Label htmlFor={`office-name-${office.id}`} className="text-xs">
+                              Office location name
+                            </Label>
+                            <Input
+                              id={`office-name-${office.id}`}
+                              value={office.name}
+                              onChange={(e) => updateOfficeField(office.id, "name", e.target.value)}
+                              placeholder="e.g. SACE Group Headquarters"
+                              required
+                            />
+                          </div>
+
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <div className="space-y-1.5">
+                              <Label htmlFor={`office-lat-${office.id}`} className="text-xs">
+                                Latitude
+                              </Label>
+                              <Input
+                                id={`office-lat-${office.id}`}
+                                type="number"
+                                step="any"
+                                min={-90}
+                                max={90}
+                                className="h-9 font-mono tabular-nums"
+                                value={office.latitude}
+                                onChange={(e) =>
+                                  updateOfficeField(office.id, "latitude", Number(e.target.value))
+                                }
+                                required
+                              />
+                            </div>
+                            <div className="space-y-1.5">
+                              <Label htmlFor={`office-lon-${office.id}`} className="text-xs">
+                                Longitude
+                              </Label>
+                              <Input
+                                id={`office-lon-${office.id}`}
+                                type="number"
+                                step="any"
+                                min={-180}
+                                max={180}
+                                className="h-9 font-mono tabular-nums"
+                                value={office.longitude}
+                                onChange={(e) =>
+                                  updateOfficeField(office.id, "longitude", Number(e.target.value))
+                                }
+                                required
+                              />
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <Label htmlFor={`office-radius-${office.id}`} className="text-xs">
+                                Allowed Radius (meters)
+                              </Label>
+                              <div className="flex items-center gap-1">
+                                {[50, 100, 250, 500].map((preset) => (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    onClick={() =>
+                                      updateOfficeField(office.id, "radiusMeters", preset)
+                                    }
+                                    className={cn(
+                                      "rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer",
+                                      Number(office.radiusMeters) === preset
+                                        ? "border-primary bg-primary/15 text-primary"
+                                        : "border-border bg-muted/40 text-muted-foreground hover:text-foreground",
+                                    )}
+                                  >
+                                    {preset}m
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <Input
+                                id={`office-radius-${office.id}`}
+                                type="number"
+                                min={10}
+                                max={50000}
+                                step={5}
+                                className="h-9 font-mono tabular-nums flex-1"
+                                value={office.radiusMeters}
+                                onChange={(e) =>
+                                  updateOfficeField(
+                                    office.id,
+                                    "radiusMeters",
+                                    Number(e.target.value),
+                                  )
+                                }
+                                required
+                              />
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={detectingOfficeId === office.id || geoBusy}
+                                onClick={() => void detectCurrentOfficeGps(office.id)}
+                                className="h-9 gap-1.5 shrink-0"
+                              >
+                                {detectingOfficeId === office.id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Navigation className="h-3.5 w-3.5" />
+                                )}
+                                {detectingOfficeId === office.id
+                                  ? "Locating..."
+                                  : "Use Current GPS"}
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    {state.officeGeofence?.updatedAt ? (
+                      <p className="text-[11px] text-muted-foreground tabular-nums">
+                        Last updated {new Date(state.officeGeofence.updatedAt).toLocaleString()}
+                      </p>
+                    ) : (
+                      <span />
+                    )}
+
                     <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      disabled={detectingLoc || geoBusy}
-                      onClick={() => void detectCurrentOfficeGps()}
+                      type="submit"
+                      disabled={geoBusy || Boolean(detectingOfficeId)}
                       className="gap-1.5"
                     >
-                      {detectingLoc ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Navigation className="h-3.5 w-3.5" />
-                      )}
-                      {detectingLoc ? "Detecting GPS..." : "Use Current GPS"}
-                    </Button>
-
-                    <Button type="submit" disabled={geoBusy || detectingLoc} className="gap-1.5">
                       {geoBusy ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
-                      {geoBusy ? "Saving..." : "Save Location Settings"}
+                      {geoBusy ? "Saving..." : "Save Location & Shift Settings"}
                     </Button>
                   </div>
-
-                  {state.officeGeofence?.updatedAt && (
-                    <p className="text-[11px] text-muted-foreground tabular-nums">
-                      Last updated {new Date(state.officeGeofence.updatedAt).toLocaleString()}
-                    </p>
-                  )}
                 </form>
               </CardContent>
             </Card>

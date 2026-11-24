@@ -87,6 +87,8 @@ export interface PunchInLocationResult {
   officeName?: string;
   latitude?: number;
   longitude?: number;
+  lateMinutes?: number;
+  requiredLogoutAt?: string | null;
 }
 
 interface Ctx {
@@ -588,6 +590,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           officeName: serverRes.officeName,
           latitude: coords.latitude,
           longitude: coords.longitude,
+          lateMinutes: serverRes.lateMinutes ?? 0,
+          requiredLogoutAt: serverRes.requiredLogoutAt ?? null,
         };
       } catch (err) {
         return {

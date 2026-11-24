@@ -306,3 +306,18 @@ export async function resolveAuthenticatedUser(): Promise<{
 } | null> {
   return resolveAuthenticatedUserFromRequest(getRequest());
 }
+
+export function createMediaAccessToken(fileId: string): string {
+  return crypto
+    .createHmac("sha256", getSessionSecret())
+    .update(`msg-file:${fileId}`)
+    .digest("base64url");
+}
+
+export function verifyMediaAccessToken(fileId: string, token: string): boolean {
+  if (!fileId || !token) return false;
+  const expected = createMediaAccessToken(fileId);
+  const a = Buffer.from(token, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}

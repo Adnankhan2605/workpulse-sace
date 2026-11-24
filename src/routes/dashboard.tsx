@@ -48,7 +48,12 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { EodLogoutDialog } from "@/components/eod-logout-dialog";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
 import { useApp, dateKey } from "@/lib/store";
-import { formatDistanceMeters } from "@/lib/geofence";
+import {
+  formatDistanceMeters,
+  formatMinutesDuration,
+  formatShiftTime12h,
+  getConfiguredOffices,
+} from "@/lib/geofence";
 import {
   elapsed,
   fmtDateTime,
@@ -62,15 +67,15 @@ import { cn } from "@/lib/utils";
 export const Route = createFileRoute("/dashboard")({
   head: () => ({
     meta: [
-      { title: "Overview — SACE Portal" },
+      { title: "DASHBOARD — SACE Portal" },
       {
         name: "description",
-        content: "Your daily workforce overview: punch status, tasks, leave and team activity.",
+        content: "Your daily workforce dashboard: punch status, tasks, leave and team activity.",
       },
-      { property: "og:title", content: "Overview — SACE Portal" },
+      { property: "og:title", content: "DASHBOARD — SACE Portal" },
       {
         property: "og:description",
-        content: "Daily workforce overview for SACE Group employees and admins.",
+        content: "Daily workforce dashboard for SACE Group employees and admins.",
       },
     ],
   }),
@@ -143,7 +148,7 @@ function DashboardPage() {
           <Tabs value={adminTab} onValueChange={(v) => setAdminTab(v as "team" | "my")}>
             <TabsList className="grid grid-cols-2 w-64">
               <TabsTrigger value="team" className="gap-1.5">
-                <Users className="h-4 w-4" /> Team Overview
+                <Users className="h-4 w-4" /> Team Dashboard
               </TabsTrigger>
               <TabsTrigger value="my" className="gap-1.5">
                 <UserCheck className="h-4 w-4" /> My Workspace
@@ -290,7 +295,9 @@ function MemberDashboard({
   const expectedMonthHours = Math.max(1, workingDays * 8);
   const attendancePct = Math.min(100, Math.round((monthHours / expectedMonthHours) * 100));
 
-  const { canPunchOut, handlePunchOutClick } = usePunchOutGuard(() => setEodOpen(true));
+  const { canPunchOutByTasks, logoutConstraint, handlePunchOutClick } = usePunchOutGuard(() =>
+    setEodOpen(true),
+  );
 
   const punchIn = async () => {
     if (record?.punchIn || punchBusy) return;
@@ -314,27 +321,35 @@ function MemberDashboard({
     }
 
     setGeofenceAlert(null);
+    const lateInfo =
+      res.lateMinutes && res.lateMinutes > 0 && res.requiredLogoutAt
+        ? ` Arrived +${formatMinutesDuration(res.lateMinutes)} late — logout shifted to ${fmtTime(res.requiredLogoutAt)}.`
+        : "";
     if (res.distanceMeters !== undefined) {
       toast.success(
-        `Punched in! Verified ${res.status === "Bypassed" ? "location" : "inside office premises"} (${formatDistanceMeters(res.distanceMeters)} from ${res.officeName ?? "office"}).`,
+        `Punched in! Verified ${res.status === "Bypassed" ? "location" : "inside office premises"} (${formatDistanceMeters(res.distanceMeters)} from ${res.officeName ?? "office"}).${lateInfo}`,
       );
     } else {
-      toast.success("Punched in. Timer started.");
+      toast.success(`Punched in. Timer started.${lateInfo}`);
     }
   };
 
   const activeGeofence = state.officeGeofence;
+  const activeOffices = getConfiguredOffices(activeGeofence).filter((o) => o.enabled);
 
   return (
     <>
       <PageHeader
-        title={`Good ${today.getHours() < 12 ? "morning" : today.getHours() < 17 ? "afternoon" : "evening"}, ${me!.fullName.split(" ")[0]}`}
-        description={today.toLocaleDateString([], {
-          weekday: "long",
-          day: "numeric",
-          month: "long",
-          year: "numeric",
-        })}
+        title="DASHBOARD"
+        description={`Good ${today.getHours() < 12 ? "morning" : today.getHours() < 17 ? "afternoon" : "evening"}, ${me!.fullName.split(" ")[0]} · ${today.toLocaleDateString(
+          [],
+          {
+            weekday: "long",
+            day: "numeric",
+            month: "long",
+            year: "numeric",
+          },
+        )}`}
         actions={<DualTimezoneClock now={now} variant="card" />}
       />
 
@@ -347,16 +362,25 @@ function MemberDashboard({
         <Card className="rounded-2xl border-border">
           <CardContent className="p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <p className="text-sm font-semibold">Work status</p>
-                {activeGeofence?.enabled && (
+                {activeGeofence?.enabled && activeOffices.length > 0 && (
                   <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                     <span aria-hidden="true">·</span>
                     <MapPin className="h-3.5 w-3.5 text-primary" />
                     <span className="tabular-nums">
-                      {activeGeofence.officeName} (
-                      {formatDistanceMeters(activeGeofence.radiusMeters)} radius)
+                      {activeOffices.length === 1
+                        ? `${activeOffices[0]!.name} (${formatDistanceMeters(activeOffices[0]!.radiusMeters)} radius)`
+                        : `${activeOffices.length} Office Locations Active`}
                     </span>
+                  </span>
+                )}
+                {activeGeofence?.shiftStartTime && activeGeofence?.shiftEndTime && (
+                  <span className="inline-flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
+                    <span aria-hidden="true">·</span>
+                    <Clock className="h-3 w-3" />
+                    Shift {formatShiftTime12h(activeGeofence.shiftStartTime)} –{" "}
+                    {formatShiftTime12h(activeGeofence.shiftEndTime)}
                   </span>
                 )}
               </div>
@@ -380,12 +404,22 @@ function MemberDashboard({
               {record?.punchIn && record.geofenceStatus && (
                 <span className="inline-flex items-center gap-1 text-emerald-500 font-medium">
                   <MapPin className="h-3 w-3" />
+                  {record.matchedOfficeName ? `${record.matchedOfficeName} · ` : ""}
                   {record.geofenceStatus}
                   {typeof record.punchInDistanceMeters === "number"
                     ? ` (${formatDistanceMeters(record.punchInDistanceMeters)})`
                     : ""}
                 </span>
               )}
+              {punchedIn &&
+                logoutConstraint.lateMinutes > 0 &&
+                logoutConstraint.requiredLogoutAt && (
+                  <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-300 font-semibold">
+                    <Clock className="h-3 w-3" />+
+                    {formatMinutesDuration(logoutConstraint.lateMinutes)} late · Logout at{" "}
+                    {fmtTime(logoutConstraint.requiredLogoutAt)}
+                  </span>
+                )}
             </div>
 
             {geofenceAlert && !record?.punchIn && (
@@ -428,10 +462,21 @@ function MemberDashboard({
                 </Button>
               ) : (
                 <Button className="w-full" variant="destructive" onClick={handlePunchOutClick}>
-                  Punch out & Submit EOD
+                  Punch out &amp; Submit EOD
                 </Button>
               )}
-              {!canPunchOut && punchedIn ? (
+              {punchedIn && logoutConstraint.blocked && logoutConstraint.requiredLogoutAt ? (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-200 tabular-nums">
+                  <span>
+                    Late arrival carry-over (+{formatMinutesDuration(logoutConstraint.lateMinutes)}
+                    ): Logout unlocked at {fmtTime(logoutConstraint.requiredLogoutAt)}.
+                  </span>
+                  <span className="font-semibold shrink-0">
+                    {formatMinutesDuration(Math.ceil(logoutConstraint.remainingMs / 60_000))} left
+                  </span>
+                </div>
+              ) : null}
+              {!canPunchOutByTasks && punchedIn ? (
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-medium text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
                   <span>
                     Submit proof for at least one completed task today before punching out.
@@ -649,7 +694,7 @@ function AdminDashboard({
   return (
     <>
       <PageHeader
-        title="Team overview"
+        title="DASHBOARD"
         description={`${team.length} people reporting into you · ${today.toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" })}`}
         actions={
           <div className="flex flex-wrap items-center gap-2.5">

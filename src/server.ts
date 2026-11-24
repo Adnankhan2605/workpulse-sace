@@ -48,7 +48,7 @@ function withSecurityHeaders(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=(self)");
+  headers.set("Permissions-Policy", "camera=(), microphone=(self), geolocation=(self)");
   if (process.env["NODE_ENV"] === "production") {
     headers.set("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
   }
@@ -61,6 +61,7 @@ function withSecurityHeaders(response: Response): Response {
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com data:",
         "img-src 'self' data: blob: https:",
+        "media-src 'self' blob: data:",
         "connect-src 'self' https://*.supabase.co https://generativelanguage.googleapis.com",
         "object-src 'none'",
         "base-uri 'self'",
@@ -125,9 +126,244 @@ async function handleBattalionApi(request: Request): Promise<Response | null> {
   }
 }
 
+async function handleMessagesUploadApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  if (path === "/api/messages/upload") {
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+
+    if (request.method !== "POST") {
+      return json({ ok: false, error: "Method not allowed." }, 405);
+    }
+
+    const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+    const auth = await resolveAuthenticatedUserFromRequest(request);
+    if (!auth) {
+      return json({ ok: false, error: "Unauthorized: Please sign in to upload files." }, 401);
+    }
+
+    try {
+      const formData = await request.formData();
+      const file = formData.get("file");
+      if (!(file instanceof File)) {
+        return json({ ok: false, error: "No file found in upload request." }, 400);
+      }
+      const { saveMessageUpload } = await import("./lib/messages-upload.server.ts");
+      const attachment = await saveMessageUpload(auth.userId, file);
+      return json({ ok: true, attachment }, 201);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to upload file.";
+      return json({ ok: false, error: message }, 400);
+    }
+  }
+
+  if (path.startsWith("/api/messages/files/") && request.method === "GET") {
+    const fileId = path.slice("/api/messages/files/".length);
+    const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+    const auth = await resolveAuthenticatedUserFromRequest(request);
+    const { readMessageUpload } = await import("./lib/messages-upload.server.ts");
+    return readMessageUpload(fileId, {
+      isAuthenticatedUser: Boolean(auth),
+      accessToken: url.searchParams.get("access"),
+      forceDownload: url.searchParams.get("download") === "1",
+    });
+  }
+
+  return null;
+}
+
+async function handleMomApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (!path.startsWith("/api/mom")) {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+
+  try {
+    // Serve stored letterhead / stamp / signature image via session OR signed HMAC token
+    if (path.startsWith("/api/mom/assets/") && request.method === "GET") {
+      const assetId = path.slice("/api/mom/assets/".length);
+      const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+      const auth = await resolveAuthenticatedUserFromRequest(request);
+      const { readMomBrandAssetFile } = await import("./lib/mom.server.ts");
+      return readMomBrandAssetFile(assetId, {
+        isAuthenticatedUser: Boolean(auth),
+        accessToken: url.searchParams.get("access"),
+      });
+    }
+
+    const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+    const auth = await resolveAuthenticatedUserFromRequest(request);
+    if (!auth) {
+      return json({ ok: false, error: "Unauthorized: Please sign in to access MOM." }, 401);
+    }
+
+    if (path === "/api/mom/workspace" && request.method === "GET") {
+      const { listMomWorkspace } = await import("./lib/mom.server.ts");
+      const data = await listMomWorkspace(auth.userId, auth.role);
+      return json(data, 200);
+    }
+
+    if (path === "/api/mom/generate" && request.method === "POST") {
+      const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+      const { generateMomFromSource } = await import("./lib/mom.server.ts");
+
+      if (contentType.includes("application/json")) {
+        const body = (await request.json()) as {
+          base64Data?: string;
+          fileName?: string;
+          mimeType?: string;
+          sourceType?: string;
+          languageHint?: string;
+          title?: string;
+        };
+        if (!body.base64Data || typeof body.base64Data !== "string") {
+          return json({ ok: false, error: "No audio or document file data provided." }, 400);
+        }
+        const rawB64 = body.base64Data.includes(",")
+          ? body.base64Data.slice(body.base64Data.indexOf(",") + 1)
+          : body.base64Data;
+        const buffer = Buffer.from(rawB64, "base64");
+        const sourceType = body.sourceType === "recording" ? "recording" : "upload";
+        const result = await generateMomFromSource(auth.userId, {
+          buffer,
+          fileName: body.fileName || "meeting-source",
+          mimeType: body.mimeType || "",
+          sourceType,
+          languageHint: body.languageHint || "auto",
+          titleOverride: body.title?.trim() || undefined,
+        });
+        return json(result, 201);
+      }
+
+      const formData = await request.formData();
+      const file = formData.get("file");
+      if (!(file instanceof File)) {
+        return json({ ok: false, error: "No audio or document file provided." }, 400);
+      }
+      const sourceTypeRaw = String(formData.get("sourceType") ?? "upload");
+      const sourceType = sourceTypeRaw === "recording" ? "recording" : "upload";
+      const languageHint = String(formData.get("languageHint") ?? "auto");
+      const titleOverride = String(formData.get("title") ?? "").trim() || undefined;
+
+      const result = await generateMomFromSource(auth.userId, {
+        file,
+        sourceType,
+        languageHint,
+        titleOverride,
+      });
+      return json(result, 201);
+    }
+
+    if (path === "/api/mom/documents" && (request.method === "POST" || request.method === "PUT")) {
+      const payload = await request.json();
+      const { saveMomDocumentRecord } = await import("./lib/mom.server.ts");
+      const result = await saveMomDocumentRecord(auth.userId, auth.role, payload);
+      return json(result, 200);
+    }
+
+    if (path.startsWith("/api/mom/documents/") && request.method === "DELETE") {
+      const docId = path.slice("/api/mom/documents/".length);
+      const { deleteMomDocumentRecord } = await import("./lib/mom.server.ts");
+      const result = await deleteMomDocumentRecord(auth.userId, auth.role, docId);
+      return json(result, 200);
+    }
+
+    if (path === "/api/mom/assets" && request.method === "POST") {
+      const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+      const { saveMomBrandAssetUpload } = await import("./lib/mom.server.ts");
+
+      if (contentType.includes("application/json")) {
+        const body = (await request.json()) as {
+          base64Data?: string;
+          fileName?: string;
+          mimeType?: string;
+          kind?: string;
+          name?: string;
+          letterheadMode?: string;
+        };
+        if (!body.base64Data || typeof body.base64Data !== "string") {
+          return json({ ok: false, error: "Please select an image file to upload." }, 400);
+        }
+        if (body.kind !== "letterhead" && body.kind !== "stamp" && body.kind !== "signature") {
+          return json({ ok: false, error: "Invalid asset type." }, 400);
+        }
+        const rawB64 = body.base64Data.includes(",")
+          ? body.base64Data.slice(body.base64Data.indexOf(",") + 1)
+          : body.base64Data;
+        const buffer = Buffer.from(rawB64, "base64");
+        const letterheadMode = body.letterheadMode === "fullpage" ? "fullpage" : "header";
+        const result = await saveMomBrandAssetUpload(auth.userId, {
+          buffer,
+          fileName: body.fileName || `${body.kind}.png`,
+          mimeType: body.mimeType || "image/png",
+          kind: body.kind,
+          name: body.name?.trim() || undefined,
+          letterheadMode,
+        });
+        return json(result, 201);
+      }
+
+      const formData = await request.formData();
+      const file = formData.get("file");
+      if (!(file instanceof File)) {
+        return json({ ok: false, error: "Please select an image file to upload." }, 400);
+      }
+      const kindRaw = String(formData.get("kind") ?? "");
+      if (kindRaw !== "letterhead" && kindRaw !== "stamp" && kindRaw !== "signature") {
+        return json({ ok: false, error: "Invalid asset type." }, 400);
+      }
+      const name = String(formData.get("name") ?? "").trim() || undefined;
+      const modeRaw = String(formData.get("letterheadMode") ?? "header");
+      const letterheadMode = modeRaw === "fullpage" ? "fullpage" : "header";
+
+      const result = await saveMomBrandAssetUpload(auth.userId, {
+        file,
+        kind: kindRaw,
+        name,
+        letterheadMode,
+      });
+      return json(result, 201);
+    }
+
+    if (path.startsWith("/api/mom/assets/") && request.method === "DELETE") {
+      const assetId = path.slice("/api/mom/assets/".length);
+      const { deleteMomBrandAssetRecord } = await import("./lib/mom.server.ts");
+      const result = await deleteMomBrandAssetRecord(auth.userId, auth.role, assetId);
+      return json(result, 200);
+    }
+
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  } catch (err) {
+    console.error("[MOM API Error]", err);
+    const message = err instanceof Error ? err.message : "MOM request failed.";
+    const status = message.startsWith("Forbidden:") ? 403 : 400;
+    return json({ ok: false, error: message }, status);
+  }
+}
+
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      const momResponse = await handleMomApi(request);
+      if (momResponse) {
+        return withSecurityHeaders(momResponse);
+      }
+      const messageUploadResponse = await handleMessagesUploadApi(request);
+      if (messageUploadResponse) {
+        return withSecurityHeaders(messageUploadResponse);
+      }
       const apiResponse = await handleBattalionApi(request);
       if (apiResponse) {
         return withSecurityHeaders(apiResponse);
@@ -138,6 +374,21 @@ export default {
       return withSecurityHeaders(normalized);
     } catch (error) {
       console.error(error);
+      let isApiRequest = false;
+      try {
+        isApiRequest = new URL(request.url).pathname.startsWith("/api/");
+      } catch {
+        isApiRequest = false;
+      }
+      if (isApiRequest) {
+        const message = error instanceof Error ? error.message : "Internal server error.";
+        return withSecurityHeaders(
+          new Response(JSON.stringify({ ok: false, error: message }), {
+            status: 500,
+            headers: { "content-type": "application/json; charset=utf-8" },
+          }),
+        );
+      }
       return withSecurityHeaders(
         new Response(renderErrorPage(), {
           status: 500,

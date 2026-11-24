@@ -33,12 +33,25 @@ export interface CompanyHoliday {
 
 export type GeofenceStatus = "Inside Office" | "Out of Bounds" | "Bypassed";
 
+export interface OfficeLocation {
+  id: string;
+  name: string;
+  latitude: number;
+  longitude: number;
+  radiusMeters: number;
+  enabled: boolean;
+}
+
 export interface OfficeGeofenceConfig {
   enabled: boolean;
   officeName: string;
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  offices?: OfficeLocation[];
+  shiftStartTime?: string; // "HH:mm"
+  shiftEndTime?: string; // "HH:mm"
+  lateCarryoverEnabled?: boolean;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -55,6 +68,10 @@ export interface AttendanceRecord {
   punchInLongitude?: number | null;
   punchInDistanceMeters?: number | null;
   geofenceStatus?: GeofenceStatus;
+  matchedOfficeId?: string;
+  matchedOfficeName?: string;
+  lateMinutes?: number;
+  requiredLogoutAt?: string | null;
 }
 
 export type TaskStatus =
@@ -144,6 +161,18 @@ export interface LeadDataset {
   tags: string[];
 }
 
+export type MessageAttachmentKind = "image" | "video" | "audio" | "pdf" | "document" | "other";
+
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  url: string;
+  kind: MessageAttachmentKind;
+  ext?: string;
+}
+
 export interface Message {
   id: string;
   conversationId: string;
@@ -151,6 +180,7 @@ export interface Message {
   body: string;
   at: string;
   readBy: string[];
+  attachment?: MessageAttachment | null;
 }
 
 export interface Conversation {
@@ -311,6 +341,64 @@ export interface PopulatedBattalion {
   members: BattalionMember[];
 }
 
+export interface MomActionItem {
+  id: string;
+  task: string;
+  owner: string;
+  deadline: string;
+  status: "Open" | "In Progress" | "Completed";
+}
+
+export interface MomOverlayElement {
+  id: string;
+  kind: "stamp" | "signature";
+  assetId: string;
+  label: string;
+  url: string;
+  xPct: number;
+  yPct: number;
+  widthPct: number;
+  rotation: number;
+  opacity: number;
+}
+
+export interface MomBrandAsset {
+  id: string;
+  kind: "letterhead" | "stamp" | "signature";
+  name: string;
+  url: string;
+  mimeType: string;
+  uploadedBy: string;
+  uploadedAt: string;
+  letterheadMode?: "header" | "fullpage";
+  isDefault?: boolean;
+}
+
+export interface MomDocument {
+  id: string;
+  title: string;
+  meetingDate: string;
+  meetingTime?: string;
+  location?: string;
+  department?: string;
+  sourceType: "recording" | "upload" | "manual";
+  sourceFileName?: string;
+  detectedLanguage?: string;
+  participants: string[];
+  contentHtml: string;
+  actionItems: MomActionItem[];
+  verbatimTranscript?: string;
+  letterheadEnabled: boolean;
+  letterheadAssetId: string | null;
+  letterheadMode?: "header" | "fullpage";
+  overlays: MomOverlayElement[];
+  visibility: "private" | "team" | "selected";
+  sharedWithIds: string[];
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AppState {
   users: User[];
   attendance: AttendanceRecord[];
@@ -330,6 +418,8 @@ export interface AppState {
   officeGeofence?: OfficeGeofenceConfig;
   userPresence?: Record<string, UserPresence>;
   battalions?: Battalion[];
+  momDocuments?: MomDocument[];
+  momBrandAssets?: MomBrandAsset[];
   ticketSeq: number;
   sessionUserId: string | null;
   /** Super Admin controls exactly what Admins can see and do. */

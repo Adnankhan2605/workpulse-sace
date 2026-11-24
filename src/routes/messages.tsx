@@ -4,11 +4,19 @@ import {
   Bell,
   CheckCheck,
   ClipboardPaste,
+  Download,
+  ExternalLink,
+  FileText,
+  Film,
   Hash,
+  ImageIcon,
   Inbox,
+  Loader2,
   Megaphone,
   MessageSquare,
   MessageSquarePlus,
+  Music,
+  Paperclip,
   Plus,
   Search,
   Send,
@@ -16,6 +24,7 @@ import {
   UserCheck,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
 import { AppShell, EmptyState, Initials, PageHeader, roleLabel } from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
@@ -33,8 +42,15 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { useApp, newId, isoNow, dateKey } from "@/lib/store";
+import { getClientSessionToken } from "@/lib/portal-session-client";
 import { fmtDate, fmtTime } from "@/lib/format";
-import type { Conversation, Message, User } from "@/lib/types";
+import type {
+  Conversation,
+  Message,
+  MessageAttachment,
+  MessageAttachmentKind,
+  User,
+} from "@/lib/types";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/messages")({
@@ -63,6 +79,125 @@ export const Route = createFileRoute("/messages")({
 });
 
 type InboxFilterTab = "all" | "direct" | "channel" | "announcement";
+
+const MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+const UNSAFE_ATTACHMENT_EXTENSIONS = new Set([
+  ".svg",
+  ".svgz",
+  ".exe",
+  ".dll",
+  ".bat",
+  ".cmd",
+  ".sh",
+  ".ps1",
+  ".msi",
+  ".scr",
+  ".vbs",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".php",
+  ".py",
+  ".rb",
+  ".pl",
+  ".jar",
+  ".app",
+  ".dmg",
+  ".iso",
+  ".lnk",
+]);
+
+const UNSAFE_ATTACHMENT_MIMES = new Set([
+  "image/svg+xml",
+  "text/html",
+  "application/xhtml+xml",
+  "application/javascript",
+  "text/javascript",
+  "application/x-msdownload",
+  "application/x-sh",
+]);
+
+interface PendingAttachment {
+  file: File;
+  kind: MessageAttachmentKind;
+  badgeLabel: string;
+  previewUrl: string | null;
+}
+
+function getFileExtension(name: string): string {
+  const idx = name.lastIndexOf(".");
+  return idx >= 0 ? name.slice(idx).toLowerCase() : "";
+}
+
+function classifyClientAttachment(file: File): { kind: MessageAttachmentKind; badgeLabel: string } {
+  const mime = (file.type || "").toLowerCase();
+  const ext = getFileExtension(file.name);
+
+  if (
+    mime.startsWith("image/") ||
+    [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"].includes(ext)
+  ) {
+    return { kind: "image", badgeLabel: "IMG" };
+  }
+  if (mime.startsWith("video/") || [".mp4", ".webm", ".mov", ".m4v", ".mkv"].includes(ext)) {
+    return { kind: "video", badgeLabel: "VIDEO" };
+  }
+  if (mime.startsWith("audio/") || [".mp3", ".wav", ".ogg", ".m4a", ".aac"].includes(ext)) {
+    return { kind: "audio", badgeLabel: "AUDIO" };
+  }
+  if (mime === "application/pdf" || ext === ".pdf") {
+    return { kind: "pdf", badgeLabel: "PDF" };
+  }
+  if (ext === ".doc" || ext === ".docx" || mime.includes("word")) {
+    return { kind: "document", badgeLabel: ext === ".doc" ? "DOC" : "DOCX" };
+  }
+  if ([".xls", ".xlsx", ".csv"].includes(ext)) {
+    return { kind: "document", badgeLabel: ext.replace(".", "").toUpperCase() || "SHEET" };
+  }
+  if ([".ppt", ".pptx"].includes(ext)) {
+    return { kind: "document", badgeLabel: ext.replace(".", "").toUpperCase() };
+  }
+  if (ext === ".txt") {
+    return { kind: "document", badgeLabel: "TXT" };
+  }
+  return { kind: "other", badgeLabel: ext.replace(".", "").toUpperCase() || "FILE" };
+}
+
+function formatAttachmentBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function validateAttachmentSelection(file: File): { ok: true } | { ok: false; error: string } {
+  const ext = getFileExtension(file.name);
+  const mime = (file.type || "").toLowerCase();
+
+  if (UNSAFE_ATTACHMENT_EXTENSIONS.has(ext) || UNSAFE_ATTACHMENT_MIMES.has(mime)) {
+    return {
+      ok: false,
+      error: `Unsupported or unsafe file type (${ext || mime}). Executable, script, HTML, and SVG files are blocked.`,
+    };
+  }
+  if (file.size <= 0) {
+    return { ok: false, error: "Selected file is empty." };
+  }
+  if (file.size > MAX_ATTACHMENT_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `File exceeds the 10 MB limit (${formatAttachmentBytes(file.size)}). Please pick a smaller file.`,
+    };
+  }
+  return { ok: true };
+}
 
 function formatMessageTime(iso?: string | null): string {
   if (!iso) return "";
@@ -129,6 +264,12 @@ function MessagesPage() {
   const [convoSearch, setConvoSearch] = React.useState("");
   const [activeId, setActiveId] = React.useState<string | null>(null);
   const [draft, setDraft] = React.useState("");
+  const [attachMenuOpen, setAttachMenuOpen] = React.useState(false);
+  const [pendingAttachment, setPendingAttachment] = React.useState<PendingAttachment | null>(null);
+  const [uploadingAttachment, setUploadingAttachment] = React.useState(false);
+  const [lightboxImage, setLightboxImage] = React.useState<{ url: string; name: string } | null>(
+    null,
+  );
 
   // Dialogs
   const [newChatOpen, setNewChatOpen] = React.useState(false);
@@ -146,6 +287,34 @@ function MessagesPage() {
   const [memberToAdd, setMemberToAdd] = React.useState("");
 
   const messagesEndRef = React.useRef<HTMLDivElement>(null);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const attachMenuRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (pendingAttachment?.previewUrl) {
+        URL.revokeObjectURL(pendingAttachment.previewUrl);
+      }
+    };
+  }, [pendingAttachment]);
+
+  React.useEffect(() => {
+    if (!attachMenuOpen) return;
+    const handleOutside = (ev: MouseEvent) => {
+      if (attachMenuRef.current && !attachMenuRef.current.contains(ev.target as Node)) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const handleEscape = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setAttachMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [attachMenuOpen]);
 
   // Ensure initial channels exist if empty
   React.useEffect(() => {
@@ -372,10 +541,79 @@ function MessagesPage() {
     .map((pid) => state.users.find((u) => u.id === pid))
     .filter((u): u is User => !!u);
 
-  const handleSendMessage = () => {
-    if (!draft.trim() || !active) return;
+  const triggerFilePicker = (acceptAttr: string) => {
+    setAttachMenuOpen(false);
+    const input = fileInputRef.current;
+    if (!input) return;
+    input.accept = acceptAttr;
+    input.value = "";
+    input.click();
+  };
+
+  const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    const validation = validateAttachmentSelection(file);
+    if (!validation.ok) {
+      toast.error(validation.error);
+      return;
+    }
+
+    const { kind, badgeLabel } = classifyClientAttachment(file);
+    const previewUrl = kind === "image" ? URL.createObjectURL(file) : null;
+
+    setPendingAttachment((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return { file, kind, badgeLabel, previewUrl };
+    });
+  };
+
+  const clearPendingAttachment = () => {
+    setPendingAttachment((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+  };
+
+  const handleSendMessage = async () => {
+    if ((!draft.trim() && !pendingAttachment) || !active || uploadingAttachment) return;
     const body = draft.trim();
+    const attachmentToUpload = pendingAttachment;
+
+    let uploadedAttachment: MessageAttachment | null = null;
+    if (attachmentToUpload) {
+      setUploadingAttachment(true);
+      try {
+        const formData = new FormData();
+        formData.append("file", attachmentToUpload.file);
+        const token = getClientSessionToken();
+        const res = await fetch("/api/messages/upload", {
+          method: "POST",
+          headers: token ? { "x-sace-session": token } : {},
+          body: formData,
+        });
+        const payload = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          attachment?: MessageAttachment;
+          error?: string;
+        } | null;
+
+        if (!res.ok || !payload?.ok || !payload.attachment) {
+          throw new Error(payload?.error ?? "Failed to upload attachment.");
+        }
+        uploadedAttachment = payload.attachment;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not upload attachment.");
+        setUploadingAttachment(false);
+        return;
+      }
+      setUploadingAttachment(false);
+    }
+
     setDraft("");
+    clearPendingAttachment();
 
     const newMsgId = newId();
     update((d) => {
@@ -386,8 +624,17 @@ function MessagesPage() {
         body,
         at: isoNow(),
         readBy: [me.id],
+        ...(uploadedAttachment ? { attachment: uploadedAttachment } : {}),
       });
     });
+
+    const previewText = body
+      ? body.length > 60
+        ? `${body.substring(0, 57)}…`
+        : body
+      : uploadedAttachment
+        ? `📎 ${uploadedAttachment.name}`
+        : "New message";
 
     // Notify other participants in direct or channel
     active.participantIds.forEach((pid) => {
@@ -397,7 +644,7 @@ function MessagesPage() {
           active.kind === "direct"
             ? `New message from ${me.fullName}`
             : `New message in #${active.name}`,
-          body.length > 60 ? `${body.substring(0, 57)}…` : body,
+          previewText,
           "/messages",
         );
       }
@@ -828,7 +1075,8 @@ function MessagesPage() {
                               <span className="font-medium text-foreground/80">
                                 {lastMsgSender}:{" "}
                               </span>
-                              {lastMsg.body}
+                              {lastMsg.body ||
+                                (lastMsg.attachment ? `📎 ${lastMsg.attachment.name}` : "")}
                             </>
                           ) : isDirect ? (
                             (other?.designation ?? "Direct message")
@@ -1029,9 +1277,19 @@ function MessagesPage() {
                                   </div>
                                 )}
 
-                                <p className="whitespace-pre-wrap leading-relaxed text-xs sm:text-sm">
-                                  {m.body}
-                                </p>
+                                {m.attachment && m.attachment.url ? (
+                                  <MessageAttachmentPreview
+                                    attachment={m.attachment}
+                                    isMe={isMe}
+                                    onOpenImage={(url, name) => setLightboxImage({ url, name })}
+                                  />
+                                ) : null}
+
+                                {m.body ? (
+                                  <p className="whitespace-pre-wrap leading-relaxed text-xs sm:text-sm">
+                                    {m.body}
+                                  </p>
+                                ) : null}
 
                                 <div
                                   className={cn(
@@ -1097,17 +1355,172 @@ function MessagesPage() {
                   </button>
                 </div>
 
+                {/* Pre-send Attachment Preview Chip */}
+                {pendingAttachment && (
+                  <div className="mt-2 mb-1 flex items-center justify-between gap-3 rounded-xl border border-[#8A007E]/30 bg-[#5B00A3]/10 px-3 py-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {pendingAttachment.previewUrl ? (
+                        <img
+                          src={pendingAttachment.previewUrl}
+                          alt={pendingAttachment.file.name}
+                          className="h-10 w-10 shrink-0 rounded-lg border border-border object-cover"
+                        />
+                      ) : (
+                        <span className="inline-flex h-10 min-w-[44px] shrink-0 items-center justify-center rounded-lg bg-[#5B00A3] px-2 text-[10px] font-bold uppercase tracking-wider text-white">
+                          {pendingAttachment.badgeLabel}
+                        </span>
+                      )}
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-foreground">
+                          {pendingAttachment.file.name}
+                        </p>
+                        <p className="text-[11px] tabular-nums text-muted-foreground">
+                          {formatAttachmentBytes(pendingAttachment.file.size)} · Ready to send
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={clearPendingAttachment}
+                      disabled={uploadingAttachment}
+                      aria-label="Remove attachment"
+                      title="Remove attachment"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-background hover:text-destructive transition-colors"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+
                 {/* Message Composer Box */}
                 <form
-                  className="flex items-center gap-2 pt-2 border-t border-border"
+                  className="relative flex items-center gap-2 pt-2 border-t border-border"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    handleSendMessage();
+                    void handleSendMessage();
                   }}
                 >
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={handleFilePicked}
+                  />
+
+                  <div ref={attachMenuRef} className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setAttachMenuOpen((prev) => !prev)}
+                      disabled={uploadingAttachment}
+                      aria-label="Attach photo, video, audio, PDF or document"
+                      title="Attach media or document (max 10 MB)"
+                      className={cn(
+                        "flex h-10 w-10 items-center justify-center rounded-full border transition-all focus:outline-hidden focus:ring-2 focus:ring-[#5B00A3]",
+                        attachMenuOpen
+                          ? "border-[#5B00A3] bg-[#5B00A3] text-white shadow-sm"
+                          : "border-border bg-background text-foreground hover:border-[#8A007E]/60 hover:bg-[#5B00A3]/10",
+                      )}
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.25"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className={cn(
+                          "h-5 w-5 transition-transform duration-150",
+                          attachMenuOpen && "rotate-45",
+                        )}
+                        aria-hidden="true"
+                      >
+                        <path d="M12 5v14M5 12h14" />
+                      </svg>
+                    </button>
+
+                    {attachMenuOpen && (
+                      <div className="absolute bottom-12 left-0 z-40 w-60 rounded-2xl border border-border bg-card p-1.5 shadow-xl">
+                        <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                          Attach Media &amp; Files (max 10 MB)
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            triggerFilePicker(
+                              ".jpg,.jpeg,.png,.webp,.gif,.mp4,.webm,.mov,image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime",
+                            )
+                          }
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/70 transition-colors"
+                        >
+                          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#5B00A3]/15 text-[#5B00A3] dark:text-purple-300">
+                            <ImageIcon className="h-4 w-4" />
+                          </span>
+                          <div>
+                            <p className="font-semibold">Photo / Video</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              JPG, PNG, WEBP, MP4, MOV
+                            </p>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => triggerFilePicker(".pdf,application/pdf")}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/70 transition-colors"
+                        >
+                          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400">
+                            <FileText className="h-4 w-4" />
+                          </span>
+                          <div>
+                            <p className="font-semibold">PDF Document</p>
+                            <p className="text-[10px] text-muted-foreground">.pdf files</p>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            triggerFilePicker(
+                              ".doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            )
+                          }
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/70 transition-colors"
+                        >
+                          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400">
+                            <FileText className="h-4 w-4" />
+                          </span>
+                          <div>
+                            <p className="font-semibold">Word / Office Doc</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              DOC, DOCX, XLSX, PPTX, TXT
+                            </p>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            triggerFilePicker(
+                              "image/jpeg,image/png,image/webp,image/gif,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip",
+                            )
+                          }
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/70 transition-colors"
+                        >
+                          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                            <Paperclip className="h-4 w-4" />
+                          </span>
+                          <div>
+                            <p className="font-semibold">Any Media / Safe File</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              Audio, Archives &amp; All Media
+                            </p>
+                          </div>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
                   <Input
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
+                    disabled={uploadingAttachment}
                     placeholder={
                       active.kind === "announcement"
                         ? "Post announcement reply or update…"
@@ -1120,10 +1533,18 @@ function MessagesPage() {
                   <Button
                     type="submit"
                     size="default"
-                    disabled={!draft.trim()}
-                    className="gap-1.5 h-10 px-4 shrink-0 shadow-xs"
+                    disabled={(!draft.trim() && !pendingAttachment) || uploadingAttachment}
+                    className="gap-1.5 h-10 px-4 shrink-0 shadow-xs bg-gradient-to-r from-[#5B00A3] to-[#8A007E] text-white hover:opacity-95"
                   >
-                    <Send className="h-4 w-4" /> Send
+                    {uploadingAttachment ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" /> Uploading...
+                      </>
+                    ) : (
+                      <>
+                        <Send className="h-4 w-4" /> Send
+                      </>
+                    )}
                   </Button>
                 </form>
               </CardContent>
@@ -1464,6 +1885,206 @@ function MessagesPage() {
           </div>
         </DialogContent>
       </Dialog>
+
+      {/* Enlarged Image Lightbox */}
+      <Dialog
+        open={Boolean(lightboxImage)}
+        onOpenChange={(open) => {
+          if (!open) setLightboxImage(null);
+        }}
+      >
+        <DialogContent className="max-w-3xl rounded-2xl p-4">
+          <DialogHeader>
+            <DialogTitle className="truncate pr-8 text-sm">{lightboxImage?.name}</DialogTitle>
+          </DialogHeader>
+          {lightboxImage && (
+            <div className="space-y-3">
+              <div className="flex max-h-[70vh] items-center justify-center overflow-hidden rounded-xl bg-black/90">
+                <img
+                  src={lightboxImage.url}
+                  alt={lightboxImage.name}
+                  className="max-h-[70vh] w-auto object-contain"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button asChild size="sm" variant="outline" className="gap-1.5">
+                  <a href={lightboxImage.url} target="_blank" rel="noopener noreferrer">
+                    <ExternalLink className="h-3.5 w-3.5" /> Open in new tab
+                  </a>
+                </Button>
+                <Button asChild size="sm" className="gap-1.5">
+                  <a href={`${lightboxImage.url}&download=1`} download={lightboxImage.name}>
+                    <Download className="h-3.5 w-3.5" /> Download
+                  </a>
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </>
+  );
+}
+
+function MessageAttachmentPreview({
+  attachment,
+  isMe,
+  onOpenImage,
+}: {
+  attachment: MessageAttachment;
+  isMe: boolean;
+  onOpenImage: (url: string, name: string) => void;
+}) {
+  if (!attachment?.url) return null;
+
+  const downloadUrl = attachment.url.includes("?")
+    ? `${attachment.url}&download=1`
+    : `${attachment.url}?download=1`;
+
+  if (attachment.kind === "image") {
+    return (
+      <div className="mb-2 space-y-1">
+        <button
+          type="button"
+          onClick={() => onOpenImage(attachment.url, attachment.name)}
+          className="group relative block overflow-hidden rounded-xl border border-black/10 bg-black/5 focus:outline-hidden"
+          title="Click to enlarge image"
+        >
+          <img
+            src={attachment.url}
+            alt={attachment.name}
+            className="max-h-60 w-auto max-w-full rounded-xl object-cover transition-transform duration-150 group-hover:scale-[1.01]"
+          />
+        </button>
+        <div
+          className={cn(
+            "flex items-center justify-between gap-2 text-[10px]",
+            isMe ? "text-primary-foreground/80" : "text-muted-foreground",
+          )}
+        >
+          <span className="truncate">{attachment.name}</span>
+          <a
+            href={downloadUrl}
+            download={attachment.name}
+            className="inline-flex shrink-0 items-center gap-1 font-medium underline-offset-2 hover:underline"
+          >
+            <Download className="h-3 w-3" /> Save
+          </a>
+        </div>
+      </div>
+    );
+  }
+
+  if (attachment.kind === "video") {
+    return (
+      <div className="mb-2 space-y-1.5">
+        <video
+          controls
+          playsInline
+          preload="metadata"
+          src={attachment.url}
+          className="max-h-64 w-full min-w-[220px] rounded-xl bg-black"
+        />
+        <div
+          className={cn(
+            "flex items-center justify-between gap-2 text-[10px]",
+            isMe ? "text-primary-foreground/80" : "text-muted-foreground",
+          )}
+        >
+          <span className="inline-flex items-center gap-1 truncate">
+            <Film className="h-3 w-3 shrink-0" />
+            {attachment.name} ({formatAttachmentBytes(attachment.size)})
+          </span>
+          <a
+            href={downloadUrl}
+            download={attachment.name}
+            className="inline-flex shrink-0 items-center gap-1 font-medium underline-offset-2 hover:underline"
+          >
+            <Download className="h-3 w-3" /> Download
+          </a>
+        </div>
+      </div>
+    );
+  }
+
+  if (attachment.kind === "audio") {
+    return (
+      <div className="mb-2 space-y-1.5 rounded-xl border border-current/15 bg-black/10 p-2.5">
+        <div className="flex items-center gap-2 text-xs font-medium">
+          <Music className="h-4 w-4 shrink-0" />
+          <span className="truncate">{attachment.name}</span>
+        </div>
+        <audio controls src={attachment.url} className="h-8 w-full min-w-[220px]" />
+      </div>
+    );
+  }
+
+  const badgeText =
+    attachment.kind === "pdf"
+      ? "PDF"
+      : attachment.ext || (attachment.kind === "document" ? "DOC" : "FILE");
+
+  return (
+    <div
+      className={cn(
+        "mb-2 flex items-center justify-between gap-3 rounded-xl border p-2.5",
+        isMe
+          ? "border-white/20 bg-white/15 text-white"
+          : "border-border bg-muted/40 text-foreground",
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-2.5">
+        <span
+          className={cn(
+            "flex h-9 min-w-[40px] shrink-0 items-center justify-center rounded-lg px-1.5 text-[10px] font-bold uppercase tracking-wider",
+            attachment.kind === "pdf" ? "bg-rose-600 text-white" : "bg-[#5B00A3] text-white",
+          )}
+        >
+          {badgeText}
+        </span>
+        <div className="min-w-0">
+          <p className="truncate text-xs font-semibold">{attachment.name}</p>
+          <p
+            className={cn(
+              "text-[10px] tabular-nums",
+              isMe ? "text-white/75" : "text-muted-foreground",
+            )}
+          >
+            {formatAttachmentBytes(attachment.size)}
+          </p>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
+        {attachment.kind === "pdf" && (
+          <a
+            href={attachment.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={cn(
+              "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors",
+              isMe
+                ? "bg-white/20 hover:bg-white/30 text-white"
+                : "bg-background hover:bg-muted border border-border",
+            )}
+            title="Open PDF"
+          >
+            <ExternalLink className="h-3 w-3" /> Open
+          </a>
+        )}
+        <a
+          href={downloadUrl}
+          download={attachment.name}
+          className={cn(
+            "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors",
+            isMe
+              ? "bg-white text-[#2D0029] hover:bg-white/90"
+              : "bg-[#5B00A3] text-white hover:opacity-90",
+          )}
+          title="Download file"
+        >
+          <Download className="h-3 w-3" /> Download
+        </a>
+      </div>
+    </div>
   );
 }

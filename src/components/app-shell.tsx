@@ -11,6 +11,7 @@ import {
   ClipboardList,
   Clock,
   FileBarChart,
+  FileSignature,
   FileText,
   Fingerprint,
   LayoutDashboard,
@@ -71,12 +72,18 @@ interface NavItem {
 const NAV: NavItem[] = [
   {
     to: "/dashboard",
-    label: "Overview",
+    label: "DASHBOARD",
     icon: LayoutDashboard,
     roles: ["super_admin", "admin", "member"],
   },
   { to: "/tasks", label: "Tasks", icon: ClipboardList, roles: ["super_admin", "admin", "member"] },
   { to: "/eod", label: "EOD Reports", icon: FileText, roles: ["super_admin", "admin", "member"] },
+  {
+    to: "/mom",
+    label: "MOM",
+    icon: FileSignature,
+    roles: ["super_admin", "admin", "member"],
+  },
   {
     to: "/attendance",
     label: "Attendance",
@@ -249,6 +256,7 @@ export function NoAccess() {
 function getNotificationModuleIcon(href?: string) {
   if (!href) return Bell;
   if (href.startsWith("/messages")) return MessageSquare;
+  if (href.startsWith("/mom")) return FileSignature;
   if (href.startsWith("/tasks")) return ClipboardList;
   if (href.startsWith("/leave")) return Plane;
   if (href.startsWith("/tickets")) return LifeBuoy;
@@ -260,6 +268,7 @@ function getNotificationModuleIcon(href?: string) {
 function getNotificationModuleColor(href?: string) {
   if (!href) return "bg-purple-500/15 text-purple-600 dark:text-purple-400";
   if (href.startsWith("/messages")) return "bg-purple-500/15 text-purple-600 dark:text-purple-400";
+  if (href.startsWith("/mom")) return "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400";
   if (href.startsWith("/tasks")) return "bg-amber-500/15 text-amber-600 dark:text-amber-400";
   if (href.startsWith("/leave")) return "bg-blue-500/15 text-blue-600 dark:text-blue-400";
   if (href.startsWith("/tickets")) return "bg-rose-500/15 text-rose-600 dark:text-rose-400";
@@ -506,8 +515,14 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
   const todayKey = dateKey(new Date());
   const rec = state.attendance.find((a) => a.userId === me?.id && a.date === todayKey);
 
-  const { isPunchedIn, isPunchedOut, canPunchOut, handlePunchOutClick } =
-    usePunchOutGuard(onOpenEod);
+  const {
+    isPunchedIn,
+    isPunchedOut,
+    canPunchOut,
+    canPunchOutByTasks,
+    logoutConstraint,
+    handlePunchOutClick,
+  } = usePunchOutGuard(onOpenEod);
 
   const handleQuickPunchIn = async () => {
     if (punchBusy) return;
@@ -526,10 +541,14 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
       return;
     }
 
+    const lateNote =
+      res.lateMinutes && res.lateMinutes > 0 && res.requiredLogoutAt
+        ? ` Arrived +${res.lateMinutes}m late — logout shifted to ${fmtTime(res.requiredLogoutAt)}.`
+        : "";
     toast.success(
-      typeof res.distanceMeters === "number"
-        ? `Punched in (${res.status} · ${formatDistanceMeters(res.distanceMeters)} from office).`
-        : "Punched in successfully. Have a great workday!",
+      (typeof res.distanceMeters === "number"
+        ? `Punched in (${res.status} · ${formatDistanceMeters(res.distanceMeters)} from ${res.officeName ?? "office"}).`
+        : "Punched in successfully. Have a great workday!") + lateNote,
     );
   };
 
@@ -545,6 +564,11 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
             <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
           </span>
           <span>In at {fmtTime(rec!.punchIn!)}</span>
+          {logoutConstraint.blocked && logoutConstraint.requiredLogoutAt && (
+            <span className="border-l border-emerald-500/30 pl-1.5 text-[11px] font-semibold text-amber-600 dark:text-amber-300 tabular-nums">
+              +{logoutConstraint.lateMinutes}m · Out {fmtTime(logoutConstraint.requiredLogoutAt)}
+            </span>
+          )}
         </Link>
         <Button
           size="sm"
@@ -552,9 +576,11 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
           onClick={handlePunchOutClick}
           className="h-8 gap-1 text-xs border-border"
           title={
-            canPunchOut
-              ? "Punch out and submit End-of-Day report"
-              : "Submit proof for at least one completed task before punching out"
+            logoutConstraint.blocked && logoutConstraint.requiredLogoutAt
+              ? `Late arrival (+${logoutConstraint.lateMinutes}m): Logout allowed after ${fmtTime(logoutConstraint.requiredLogoutAt)}`
+              : canPunchOut && canPunchOutByTasks
+                ? "Punch out and submit End-of-Day report"
+                : "Submit proof for at least one completed task before punching out"
           }
         >
           <LogOut className="h-3.5 w-3.5" /> Punch out

@@ -49,7 +49,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useApp, dateKey, newId } from "@/lib/store";
 import { EodLogoutDialog } from "@/components/eod-logout-dialog";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
-import { formatDistanceMeters } from "@/lib/geofence";
+import { formatDistanceMeters, formatMinutesDuration } from "@/lib/geofence";
 import { fmtTime, getRecordActualHours, hoursLabel, titleCase } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type {
@@ -116,7 +116,8 @@ function AttendancePage() {
     distanceMeters?: number;
     radiusMeters?: number;
   } | null>(null);
-  const { canPunchOut, handlePunchOutClick } = usePunchOutGuard(() => setEodOpen(true));
+  const { canPunchOut, canPunchOutByTasks, logoutConstraint, handlePunchOutClick } =
+    usePunchOutGuard(() => setEodOpen(true));
 
   React.useEffect(() => {
     if (me && !selectedUserId) {
@@ -153,10 +154,14 @@ function AttendancePage() {
     }
 
     setGeofenceError(null);
+    const lateInfo =
+      res.lateMinutes && res.lateMinutes > 0 && res.requiredLogoutAt
+        ? ` Arrived +${formatMinutesDuration(res.lateMinutes)} late — logout shifted to ${fmtTime(res.requiredLogoutAt)}.`
+        : "";
     toast.success(
-      typeof res.distanceMeters === "number"
+      (typeof res.distanceMeters === "number"
         ? `Punched in (${res.status} · ${formatDistanceMeters(res.distanceMeters)} from ${res.officeName ?? "office"}).`
-        : "Punched in. Your daily attendance is now active.",
+        : "Punched in. Your daily attendance is now active.") + lateInfo,
     );
   };
 
@@ -479,17 +484,32 @@ function AttendancePage() {
         </div>
       )}
 
-      {isPunchedIn && !canPunchOut && (
+      {isPunchedIn && logoutConstraint.blocked && logoutConstraint.requiredLogoutAt && (
         <div
           role="status"
-          className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
+          className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200 tabular-nums"
+        >
+          <span>
+            Late shift carry-over (+{formatMinutesDuration(logoutConstraint.lateMinutes)}): Your
+            required logout time has been shifted to {fmtTime(logoutConstraint.requiredLogoutAt)}.
+          </span>
+          <span className="font-semibold shrink-0">
+            {formatMinutesDuration(Math.ceil(logoutConstraint.remainingMs / 60_000))} remaining
+          </span>
+        </div>
+      )}
+
+      {isPunchedIn && !canPunchOutByTasks && (
+        <div
+          role="status"
+          className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
         >
           <span>
             You must submit proof for at least one completed task before punching out today.
           </span>
           <Link
             to="/tasks"
-            className="font-semibold text-amber-300 underline-offset-2 hover:underline shrink-0"
+            className="font-semibold text-amber-900 dark:text-amber-300 underline-offset-2 hover:underline shrink-0"
           >
             Go to tasks
           </Link>

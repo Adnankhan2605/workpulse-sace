@@ -2,7 +2,12 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requirePortalAuth } from "./portal-auth.middleware.ts";
 import { isSafeImageSrc, sanitizeExternalUrl } from "./security.ts";
-import { DEFAULT_OFFICE_GEOFENCE, evaluateGeofence } from "./geofence.ts";
+import {
+  DEFAULT_OFFICE_GEOFENCE,
+  calculateShiftScheduleForPunchIn,
+  evaluateGeofence,
+  getConfiguredOffices,
+} from "./geofence.ts";
 import type {
   AppNotification,
   AppState,
@@ -559,6 +564,8 @@ export const saveScopedPortalState = createServerFn({ method: "POST" })
       officeGeofence: activeGeofence,
       userPresence: existing.userPresence ?? {},
       battalions: existing.battalions ?? [],
+      momDocuments: existing.momDocuments ?? [],
+      momBrandAssets: existing.momBrandAssets ?? [],
       ticketSeq: Math.max(existing.ticketSeq ?? 1000, incoming.ticketSeq),
       sessionUserId: null, // Never persist active session ID in shared DB blob
       adminPerms,
@@ -581,12 +588,31 @@ export const saveScopedPortalState = createServerFn({ method: "POST" })
     return { ok: true as const, timestamp: new Date().toISOString() };
   });
 
+const OfficeLocationSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(120),
+  latitude: z.number().finite().min(-90).max(90),
+  longitude: z.number().finite().min(-180).max(180),
+  radiusMeters: z.number().finite().min(10).max(50_000),
+  enabled: z.boolean(),
+});
+
 const OfficeGeofenceSchema = z.object({
   enabled: z.boolean(),
   officeName: z.string().trim().min(1).max(120),
   latitude: z.number().finite().min(-90).max(90),
   longitude: z.number().finite().min(-180).max(180),
   radiusMeters: z.number().finite().min(10).max(50_000),
+  offices: z.array(OfficeLocationSchema).min(1).max(50).optional(),
+  shiftStartTime: z
+    .string()
+    .regex(/^\d{1,2}:\d{2}$/, "Shift login time must be HH:MM")
+    .optional(),
+  shiftEndTime: z
+    .string()
+    .regex(/^\d{1,2}:\d{2}$/, "Shift logout time must be HH:MM")
+    .optional(),
+  lateCarryoverEnabled: z.boolean().optional(),
 });
 
 export const saveOfficeGeofenceConfig = createServerFn({ method: "POST" })
@@ -625,12 +651,45 @@ export const saveOfficeGeofenceConfig = createServerFn({ method: "POST" })
     }
 
     const now = new Date().toISOString();
+    const normalizedOffices = (
+      data.offices && data.offices.length > 0
+        ? data.offices
+        : [
+            {
+              id: "office-hq",
+              name: data.officeName,
+              latitude: data.latitude,
+              longitude: data.longitude,
+              radiusMeters: data.radiusMeters,
+              enabled: true,
+            },
+          ]
+    ).map((o) => ({
+      id: o.id.trim(),
+      name: o.name.trim(),
+      latitude: Number(o.latitude.toFixed(6)),
+      longitude: Number(o.longitude.toFixed(6)),
+      radiusMeters: Math.round(o.radiusMeters),
+      enabled: o.enabled,
+    }));
+
+    const primaryOffice = normalizedOffices[0]!;
+    const shiftStartTime =
+      data.shiftStartTime ?? existing.officeGeofence?.shiftStartTime ?? "09:30";
+    const shiftEndTime = data.shiftEndTime ?? existing.officeGeofence?.shiftEndTime ?? "18:30";
+    const lateCarryoverEnabled =
+      data.lateCarryoverEnabled ?? existing.officeGeofence?.lateCarryoverEnabled ?? true;
+
     const updatedConfig: OfficeGeofenceConfig = {
       enabled: data.enabled,
-      officeName: data.officeName,
-      latitude: Number(data.latitude.toFixed(6)),
-      longitude: Number(data.longitude.toFixed(6)),
-      radiusMeters: Math.round(data.radiusMeters),
+      officeName: primaryOffice.name,
+      latitude: primaryOffice.latitude,
+      longitude: primaryOffice.longitude,
+      radiusMeters: primaryOffice.radiusMeters,
+      offices: normalizedOffices,
+      shiftStartTime,
+      shiftEndTime,
+      lateCarryoverEnabled,
       updatedAt: now,
       updatedBy: context.userId,
     };
@@ -639,7 +698,7 @@ export const saveOfficeGeofenceConfig = createServerFn({ method: "POST" })
       id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       actorId: context.userId,
       action: "office_geofence_updated",
-      detail: `Office geofence "${updatedConfig.officeName}" set to (${updatedConfig.latitude}, ${updatedConfig.longitude}) · radius ${updatedConfig.radiusMeters}m · ${updatedConfig.enabled ? "Enabled" : "Disabled"}.`,
+      detail: `Configured ${normalizedOffices.length} office location(s) (primary "${updatedConfig.officeName}"), shift ${shiftStartTime}–${shiftEndTime} (late carry-over: ${lateCarryoverEnabled ? "On" : "Off"}), geofence ${updatedConfig.enabled ? "Enabled" : "Disabled"}.`,
       at: now,
     };
 
@@ -696,7 +755,14 @@ export const punchInWithGeofence = createServerFn({ method: "POST" })
     ]);
 
     const existing = (stateRows[0]?.data as AppState | undefined) ?? createSeedState();
-    const config: OfficeGeofenceConfig = existing.officeGeofence ?? { ...DEFAULT_OFFICE_GEOFENCE };
+    const rawConfig: OfficeGeofenceConfig = existing.officeGeofence ?? {
+      ...DEFAULT_OFFICE_GEOFENCE,
+    };
+    const config: OfficeGeofenceConfig = {
+      ...DEFAULT_OFFICE_GEOFENCE,
+      ...rawConfig,
+      offices: getConfiguredOffices(rawConfig),
+    };
 
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
@@ -711,16 +777,18 @@ export const punchInWithGeofence = createServerFn({ method: "POST" })
       (a) => a.userId === context.userId && a.date === todayKey,
     );
     if (existingIdx >= 0 && existingAttendance[existingIdx]?.punchIn) {
+      const existingRec = existingAttendance[existingIdx]!;
       return {
         ok: true as const,
         alreadyPunchedIn: true,
         allowed: true,
-        status: existingAttendance[existingIdx]?.geofenceStatus ?? evaluation.status,
-        distanceMeters:
-          existingAttendance[existingIdx]?.punchInDistanceMeters ?? evaluation.distanceMeters,
-        radiusMeters: config.radiusMeters,
-        officeName: config.officeName,
-        record: existingAttendance[existingIdx]!,
+        status: existingRec.geofenceStatus ?? evaluation.status,
+        distanceMeters: existingRec.punchInDistanceMeters ?? evaluation.distanceMeters,
+        radiusMeters: evaluation.radiusMeters,
+        officeName: existingRec.matchedOfficeName ?? evaluation.officeName,
+        lateMinutes: existingRec.lateMinutes ?? 0,
+        requiredLogoutAt: existingRec.requiredLogoutAt ?? null,
+        record: existingRec,
       };
     }
 
@@ -728,7 +796,7 @@ export const punchInWithGeofence = createServerFn({ method: "POST" })
       id: cryptoMod.randomUUID().slice(0, 12),
       actorId: context.userId,
       action: evaluation.allowed ? "punch_in_geofence_verified" : "punch_in_geofence_blocked",
-      detail: `Punch-in ${evaluation.allowed ? "approved" : "blocked"} (${evaluation.status}) at (${lat}, ${lon}) · ${evaluation.distanceMeters}m from ${config.officeName} (limit ${config.radiusMeters}m, source: ${data.source ?? "dashboard"})`,
+      detail: `Punch-in ${evaluation.allowed ? "approved" : "blocked"} (${evaluation.status}) at (${lat}, ${lon}) · ${evaluation.distanceMeters}m from ${evaluation.officeName} (limit ${evaluation.radiusMeters}m, source: ${data.source ?? "dashboard"})`,
       at: nowIso,
     };
 
@@ -753,12 +821,15 @@ export const punchInWithGeofence = createServerFn({ method: "POST" })
         allowed: false,
         status: evaluation.status,
         distanceMeters: evaluation.distanceMeters,
-        radiusMeters: config.radiusMeters,
-        officeName: config.officeName,
-        error:
-          "Access Denied: You are outside the office premises. Please move closer to punch in.",
+        radiusMeters: evaluation.radiusMeters,
+        officeName: evaluation.officeName,
+        lateMinutes: 0,
+        requiredLogoutAt: null,
+        error: `Access Denied: You are outside all configured office boundaries (${evaluation.distanceMeters}m from nearest office ${evaluation.officeName}).`,
       };
     }
+
+    const shiftSchedule = calculateShiftScheduleForPunchIn(nowDate, config);
 
     let savedRecord: AttendanceRecord;
     if (existingIdx >= 0) {
@@ -773,6 +844,10 @@ export const punchInWithGeofence = createServerFn({ method: "POST" })
         punchInLongitude: lon,
         punchInDistanceMeters: evaluation.distanceMeters,
         geofenceStatus: evaluation.status,
+        matchedOfficeId: evaluation.officeId,
+        matchedOfficeName: evaluation.officeName,
+        lateMinutes: shiftSchedule.lateMinutes,
+        requiredLogoutAt: shiftSchedule.requiredLogoutAt,
       };
       existingAttendance[existingIdx] = savedRecord;
     } else {
@@ -788,6 +863,10 @@ export const punchInWithGeofence = createServerFn({ method: "POST" })
         punchInLongitude: lon,
         punchInDistanceMeters: evaluation.distanceMeters,
         geofenceStatus: evaluation.status,
+        matchedOfficeId: evaluation.officeId,
+        matchedOfficeName: evaluation.officeName,
+        lateMinutes: shiftSchedule.lateMinutes,
+        requiredLogoutAt: shiftSchedule.requiredLogoutAt,
       };
       existingAttendance.push(savedRecord);
     }
@@ -814,8 +893,10 @@ export const punchInWithGeofence = createServerFn({ method: "POST" })
       allowed: true,
       status: evaluation.status,
       distanceMeters: evaluation.distanceMeters,
-      radiusMeters: config.radiusMeters,
-      officeName: config.officeName,
+      radiusMeters: evaluation.radiusMeters,
+      officeName: evaluation.officeName,
+      lateMinutes: shiftSchedule.lateMinutes,
+      requiredLogoutAt: shiftSchedule.requiredLogoutAt,
       record: savedRecord,
     };
   });
