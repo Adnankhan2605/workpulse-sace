@@ -1,4 +1,4 @@
-# Remix of Remix of Remix of SACE Workforce Hub
+#  SACE WorkPulse Hub
 
 this is our logo and colour combination
 
